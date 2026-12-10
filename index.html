@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AURUM — премиальный планировщик</title>
+<meta name="description" content="AURUM — премиальный планировщик: календарь месяца, задачи дня и прогресс в одном месте.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 44 44'%3E%3Crect width='44' height='44' rx='10' fill='%230b0d10'/%3E%3Cpath d='M22 7 37 22 22 37 7 22Z' fill='none' stroke='%23c8a96f' stroke-width='1.4'/%3E%3Ctext x='22' y='27' font-family='Georgia,serif' font-size='13' fill='%23e8d2a4' text-anchor='middle'%3EA%3C/text%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@400;500;600&family=Inter:wght@300;400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+<script>
+  try {
+    var saved = JSON.parse(localStorage.getItem('aurum.planner.v1') || '{}');
+    if (saved && saved.theme === 'light') document.documentElement.dataset.theme = 'light';
+  } catch (e) {}
+</script>
+</head>
+<body>
+
+<div class="app" id="app" data-view="month">
+
+  <!-- ─────────────── Sidebar ─────────────── -->
+  <aside class="sidebar">
+    <header class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 44 44" fill="none">
+          <path d="M22 4 40 22 22 40 4 22Z" stroke="currentColor" stroke-width="1"/>
+          <path d="M22 11.5 32.5 22 22 32.5 11.5 22Z" stroke="currentColor" stroke-width=".6" opacity=".55"/>
+          <text x="22" y="26.5" text-anchor="middle" font-family="Georgia, serif" font-size="12" fill="currentColor">A</text>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <h1>Aurum</h1>
+        <p>планировщик</p>
+      </div>
+    </header>
+
+    <button class="btn-new" id="newTaskBtn" type="button">
+      <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+      <span class="full">Новая задача</span>
+      <span class="short">Задача</span>
+    </button>
+
+    <nav class="nav" aria-label="Разделы">
+      <button class="nav-item is-active" data-view="month" type="button">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15.5" rx="2.5" stroke="currentColor" stroke-width="1.3"/><path d="M3.5 9.5h17M8 3v3.4M16 3v3.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+        <span>Месяц</span>
+      </button>
+      <button class="nav-item" data-view="agenda" type="button">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M8 6.5h12M8 12h12M8 17.5h8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><circle cx="4" cy="6.5" r="1.1" fill="currentColor"/><circle cx="4" cy="12" r="1.1" fill="currentColor"/><circle cx="4" cy="17.5" r="1.1" fill="currentColor"/></svg>
+        <span>Повестка</span>
+      </button>
+    </nav>
+
+    <section class="today-card" aria-label="Сегодня">
+      <div class="tc-top">
+        <span class="eyebrow">Сегодня</span>
+        <span class="tc-week" id="tcWeek">—</span>
+      </div>
+      <div class="tc-main">
+        <div class="tc-date">
+          <p class="tc-day" id="tcDay">1</p>
+          <p class="tc-month" id="tcMonth">января</p>
+        </div>
+        <div class="ring" aria-hidden="true">
+          <svg viewBox="0 0 74 74">
+            <circle class="ring-track" cx="37" cy="37" r="31"/>
+            <circle class="ring-value" id="ringValue" cx="37" cy="37" r="31"/>
+          </svg>
+          <span class="ring-label" id="ringLabel">0%</span>
+        </div>
+      </div>
+      <p class="tc-note" id="tcNote">Задач пока нет</p>
+    </section>
+
+    <section class="stat-card" aria-label="Статистика месяца">
+      <div class="sc-head">
+        <span class="eyebrow" id="scMonth">Месяц</span>
+        <span class="sc-pct" id="scPct">0%</span>
+      </div>
+      <div class="bar"><i id="scBar" style="width:0%"></i></div>
+      <div class="sc-grid">
+        <div><b id="scTotal">0</b><span>задач</span></div>
+        <div><b id="scDone">0</b><span>готово</span></div>
+        <div><b id="scLeft">0</b><span>осталось</span></div>
+      </div>
+    </section>
+
+    <footer class="sidebar-footer">
+      <button class="sync-btn" id="googleBtn" type="button" aria-haspopup="dialog" title="Синхронизация с Google Календарём">
+        <span class="sync-g" aria-hidden="true">G</span>
+        <span class="sync-text">
+          <span class="sync-label">Google Календарь</span>
+          <span class="sync-state" id="syncState">не настроено</span>
+        </span>
+        <span class="sync-dot" id="syncDot" data-state="off" aria-hidden="true"></span>
+      </button>
+      <button class="theme-toggle" id="themeToggle" type="button" aria-label="Переключить тему">
+        <span class="tt-icon" id="ttIcon" aria-hidden="true"></span>
+        <span class="tt-label" id="ttLabel">Тёмная тема</span>
+      </button>
+      <p class="hints">← → месяцы&nbsp;&nbsp;·&nbsp;&nbsp;T сегодня&nbsp;&nbsp;·&nbsp;&nbsp;N задача</p>
+    </footer>
+  </aside>
+
+  <!-- ─────────────── Main ─────────────── -->
+  <main class="main">
+    <header class="topbar">
+      <div class="head">
+        <p class="eyebrow" id="headEyebrow">Календарь · 2026</p>
+        <h2 class="display" id="headTitle">Декабрь</h2>
+      </div>
+      <div class="controls">
+        <label class="search">
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="11" cy="11" r="6.5" stroke="currentColor" stroke-width="1.3"/><path d="m16 16 4.5 4.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+          <input id="search" type="search" placeholder="Поиск задач" autocomplete="off" spellcheck="false">
+        </label>
+        <div class="month-nav">
+          <button class="icon-btn" id="prevBtn" type="button" aria-label="Предыдущий месяц">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M14.5 6 9 12l5.5 6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <button class="btn-ghost" id="todayBtn" type="button">Сегодня</button>
+          <button class="icon-btn" id="nextBtn" type="button" aria-label="Следующий месяц">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M9.5 6 15 12l-5.5 6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <section class="view month-view" id="monthView">
+      <div class="weekdays" id="weekdays" aria-hidden="true"></div>
+      <div class="calendar" id="calendar" role="group" aria-label="Календарь месяца"></div>
+    </section>
+
+    <section class="view agenda-view" id="agendaView" hidden>
+      <div class="agenda-list" id="agendaList"></div>
+    </section>
+  </main>
+
+  <!-- ─────────────── Day panel ─────────────── -->
+  <aside class="panel" id="panel" aria-label="Задачи выбранного дня">
+    <header class="panel-head">
+      <div class="date-badge">
+        <span class="db-day" id="panelDay">1</span>
+        <span class="db-mon" id="panelMon">янв</span>
+      </div>
+      <div class="panel-title">
+        <p class="eyebrow" id="panelWeekday">Сегодня</p>
+        <h3 id="panelFull">1 января 2026</h3>
+      </div>
+      <button class="icon-btn panel-close" id="panelClose" type="button" aria-label="Закрыть">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m7 7 10 10M17 7 7 17" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+      </button>
+    </header>
+
+    <div class="panel-progress">
+      <div class="pp-row">
+        <span id="panelProgressLabel">Задач пока нет</span>
+        <span class="pp-pct" id="panelProgressPct">0%</span>
+      </div>
+      <div class="bar"><i id="panelBar" style="width:0%"></i></div>
+    </div>
+
+    <ul class="task-list" id="taskList"></ul>
+
+    <form class="task-form" id="taskForm" autocomplete="off">
+      <label class="field-title">
+        <span class="plus" aria-hidden="true">+</span>
+        <input id="taskTitle" type="text" maxlength="120" placeholder="Что нужно сделать?" required>
+      </label>
+      <div class="form-row">
+        <input id="taskTime" type="time" aria-label="Время задачи">
+        <select id="taskPriority" aria-label="Приоритет">
+          <option value="high">Важно</option>
+          <option value="medium" selected>Обычно</option>
+          <option value="low">Идея</option>
+        </select>
+        <button class="btn-gold" type="submit">Добавить</button>
+      </div>
+      <p class="form-hint">Enter — сохранить · задача появится в выбранном дне</p>
+    </form>
+  </aside>
+
+  <div class="backdrop" id="backdrop"></div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<div class="modal" id="syncModal" hidden>
+  <div class="modal-scrim" data-sync-close></div>
+  <section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="syncTitle">
+    <header class="modal-head">
+      <div>
+        <p class="eyebrow">Aurum × Google</p>
+        <h3 id="syncTitle">Синхронизация</h3>
+      </div>
+      <button class="icon-btn" type="button" data-sync-close aria-label="Закрыть">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m7 7 10 10M17 7 7 17" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+      </button>
+    </header>
+    <div class="modal-body" id="syncBody"></div>
+    <footer class="modal-foot">
+      <span>Напоминание за 15 минут · календарь AURUM</span>
+      <span>Данные — в вашем Google</span>
+    </footer>
+  </section>
+</div>
+
+<script src="config.js"></script>
+<script src="app.js"></script>
+<script src="google-sync.js"></script>
+</body>
+</html>
