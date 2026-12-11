@@ -1,50 +1,38 @@
 /* ══════════════════════════════════════════════════════════
-   AURUM × Google Calendar
-   Двусторонняя синхронизация с отдельным календарём AURUM.
+   AURUM × Google Календарь через Google Apps Script
+   Без Google Cloud и OAuth: приложение общается с веб-приложением
+   Apps Script по JSONP. Скрипт работает в вашем аккаунте.
    ══════════════════════════════════════════════════════════ */
 (function () {
   'use strict';
 
   const CONFIG = Object.assign({
-    googleClientId: '',
-    reminderMinutes: 15,
-    allDayReminderMinutes: 540,
-    calendarName: 'AURUM'
+    calendarName: 'AURUM',
+    reminderMinutes: 15
   }, window.AURUM_CONFIG || {});
 
-  const SCOPE = 'https://www.googleapis.com/auth/calendar';
-  const ROOT = 'https://www.googleapis.com/calendar/v3';
-
   const KEYS = {
-    client: 'aurum.google.clientId',
-    calendar: 'aurum.google.calendarId',
-    last: 'aurum.google.lastSync',
-    trash: 'aurum.google.trash',
-    token: 'aurum.google.token',
-    expiry: 'aurum.google.expiry'
+    url: 'aurum.apps.url',
+    secret: 'aurum.apps.secret',
+    calendar: 'aurum.apps.calendarId',
+    last: 'aurum.apps.lastSync',
+    trash: 'aurum.apps.trash'
   };
 
   const PRIO_LABEL = { high: 'Важно', medium: 'Обычно', low: 'Идея' };
 
-  const TZ = (function () {
-    try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Europe/Minsk'; }
-    catch (err) { return 'Europe/Minsk'; }
-  })();
-
   const st = {
-    clientId: '',
+    url: '',
+    secret: '',
     calendarId: '',
-    token: '',
-    expiry: 0,
+    calendar: CONFIG.calendarName,
     lastSync: 0,
     status: 'off',
     error: '',
     formError: '',
     busy: false,
     modalOpen: false,
-    editClient: false,
-    silent: false,
-    gis: null,
+    editCreds: false,
     debounce: 0,
     timer: 0,
     lastFocus: null
@@ -95,21 +83,6 @@
     try { localStorage.removeItem(key); } catch (err) { /* ignore */ }
   }
 
-  function readSession(key, fallback = '') {
-    try {
-      const value = sessionStorage.getItem(key);
-      return value === null ? fallback : value;
-    } catch (err) { return fallback; }
-  }
-
-  function writeSession(key, value) {
-    try { sessionStorage.setItem(key, value); } catch (err) { /* ignore */ }
-  }
-
-  function removeSession(key) {
-    try { sessionStorage.removeItem(key); } catch (err) { /* ignore */ }
-  }
-
   function lastSyncText() {
     if (!st.lastSync) return 'ещё не синхронизировалось';
     const diff = Date.now() - st.lastSync;
@@ -117,14 +90,6 @@
     if (diff < 3600000) return `${Math.round(diff / 60000)} мин назад`;
     const d = new Date(st.lastSync);
     return `сегодня, ${d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}`;
-  }
-
-  class ApiError extends Error {
-    constructor(message, status) {
-      super(message);
-      this.name = 'ApiError';
-      this.status = status || 0;
-    }
   }
 
   /* ─────────────── Tombstones ─────────────── */
@@ -141,202 +106,66 @@
     write(KEYS.trash, JSON.stringify([...tombstones]));
   }
 
-  /* ─────────────── Google API ─────────────── */
-  function clearToken() {
-    st.token = '';
-    st.expiry = 0;
-    removeSession(KEYS.token);
-    removeSession(KEYS.expiry);
-  }
-
-  function restoreToken() {
-    const token = readSession(KEYS.token);
-    const expiry = Number(readSession(KEYS.expiry, '0')) || 0;
-    if (token && expiry > Date.now() + 30000) {
-      st.token = token;
-      st.expiry = expiry;
-      return true;
-    }
-    if (token) clearToken();
-    return false;
-  }
-
-  function loadGis() {
-    if (window.google && google.accounts && google.accounts.oauth2) return Promise.resolve();
-    if (st.gis) return st.gis;
-    st.gis = new Promise((resolve, reject) => {
-      const script = document.createElement('script');
-      script.src = 'https://accounts.google.com/gsi/client';
-      script.async = true;
-      script.defer = true;
-      script.onload = () => resolve();
-      script.onerror = () => {
-        st.gis = null;
-        reject(new Error('Не удалось загрузить Google Sign-In. Проверьте интернет.'));
-      };
-      document.head.appendChild(script);
-    });
-    return st.gis;
-  }
-
-  function requestToken() {
-    if (location.protocol === 'file:') {
-      return Promise.reject(new Error('Google-вход не работает из локального файла. Откройте приложение по адресу http(s).'));
-    }
-    return loadGis().then(() => new Promise((resolve, reject) => {
-      let settled = false;
-      let timer = 0;
-      const finish = (err) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (err) reject(err);
-        else resolve();
-      };
-      timer = window.setTimeout(() => finish(new Error('Вход через Google не завершён. Разрешите всплывающие окна и попробуйте снова.')), 90000);
-
-      let client;
-      try {
-        client = google.accounts.oauth2.initTokenClient({
-          client_id: st.clientId,
-          scope: SCOPE,
-          callback: (resp) => {
-            if (!resp || resp.error || !resp.access_token) {
-              finish(new Error((resp && resp.error_description) || 'Google не выдал доступ'));
-              return;
-            }
-            st.token = resp.access_token;
-            const expires = Number(resp.expires_in) || 3600;
-            st.expiry = Date.now() + Math.max(120, expires - 60) * 1000;
-            writeSession(KEYS.token, st.token);
-            writeSession(KEYS.expiry, String(st.expiry));
-            finish();
-          },
-          error_callback: (err) => {
-            finish(new Error((err && err.message) || 'Вход через Google отменён'));
-          }
-        });
-      } catch (err) {
-        finish(new Error('Проверьте Client ID и адрес приложения: ' + err.message));
+  /* ─────────────── JSONP transport ─────────────── */
+  function jsonp(action, payload) {
+    return new Promise((resolve, reject) => {
+      if (!st.url || !st.secret) {
+        reject(new Error('Сначала подключите скрипт Google'));
         return;
       }
-      client.requestAccessToken({ prompt: '' });
-    }));
-  }
 
-  async function api(path, options = {}) {
-    if (!st.token) throw new ApiError('Требуется вход в Google', 401);
-
-    const response = await fetch(ROOT + path, {
-      method: options.method || 'GET',
-      headers: {
-        Authorization: 'Bearer ' + st.token,
-        'Content-Type': 'application/json'
-      },
-      body: options.body ? JSON.stringify(options.body) : undefined
-    });
-
-    if (response.status === 401) {
-      clearToken();
-      throw new ApiError('Сессия Google истекла — войдите снова', 401);
-    }
-    if (response.status === 404 && (options.method || 'GET') === 'DELETE') return null;
-    if (response.status === 410) return null;
-
-    if (!response.ok) {
-      let message = response.status + ' ' + response.statusText;
-      try {
-        const data = await response.json();
-        if (data && data.error && data.error.message) message = data.error.message;
-      } catch (err) { /* ignore */ }
-      throw new ApiError(message, response.status);
-    }
-
-    if (response.status === 204) return null;
-    try { return await response.json(); } catch (err) { return null; }
-  }
-
-  async function ensureCalendar() {
-    const previous = st.calendarId;
-
-    if (st.calendarId) {
-      try {
-        const calendar = await api('/calendars/' + encodeURIComponent(st.calendarId));
-        if (calendar && calendar.id) return;
-      } catch (err) {
-        if (err.status !== 404) throw err;
-        st.calendarId = '';
-      }
-    }
-
-    const list = await api('/users/me/calendarList?maxResults=250&minAccessRole=owner');
-    const name = CONFIG.calendarName;
-    const found = (list.items || []).find((c) => c.summary === name || c.summaryOverride === name);
-
-    let id;
-    if (found) {
-      id = found.id;
-    } else {
-      const created = await api('/calendars', {
-        method: 'POST',
-        body: {
-          summary: name,
-          timeZone: TZ,
-          description: 'Задачи приложения AURUM · синхронизация'
-        }
-      });
-      id = created.id;
-    }
-
-    st.calendarId = id;
-    write(KEYS.calendar, id);
-
-    const hasRemoteLinks = (state.tasks || []).some((t) => t.googleId);
-    if (hasRemoteLinks && previous !== id) resetGoogleLinks();
-  }
-
-  function resetGoogleLinks() {
-    for (const task of state.tasks) {
-      if (task.googleId) {
-        delete task.googleId;
-        delete task.etag;
-        task.dirty = true;
-      }
-    }
-    st.lastSync = 0;
-    remove(KEYS.last);
-  }
-
-  async function fetchEvents() {
-    const items = [];
-    let pageToken = '';
-    let truncated = false;
-
-    do {
+      const cb = '__aurum_cb_' + Math.random().toString(36).slice(2, 10);
       const params = new URLSearchParams({
-        timeMin: '2000-01-01T00:00:00Z',
-        timeMax: '2100-01-01T00:00:00Z',
-        maxResults: '2500',
-        singleEvents: 'true',
-        showDeleted: 'false',
-        privateExtendedProperty: 'aurum=1'
+        action: action,
+        token: st.secret,
+        callback: cb,
+        _: String(Date.now())
       });
-      if (pageToken) params.set('pageToken', pageToken);
+      if (payload !== undefined) params.set('payload', JSON.stringify(payload));
 
-      const data = await api('/calendars/' + encodeURIComponent(st.calendarId) + '/events?' + params.toString());
-      items.push(...(data.items || []));
-      pageToken = data.nextPageToken || '';
-      if (items.length >= 5000) { truncated = true; break; }
-    } while (pageToken);
+      const script = document.createElement('script');
+      let done = false;
 
-    return { items, truncated };
+      const cleanup = () => {
+        clearTimeout(timer);
+        try { delete window[cb]; } catch (err) { window[cb] = undefined; }
+        if (script.parentNode) script.parentNode.removeChild(script);
+      };
+
+      const fail = (message) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        reject(new Error(message));
+      };
+
+      const timer = window.setTimeout(() => {
+        fail('Google не ответил за 25 секунд. Проверьте URL и доступ «Anyone».');
+      }, 25000);
+
+      window[cb] = (data) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        if (data && data.ok) resolve(data);
+        else reject(new Error((data && data.error) || 'Скрипт вернул ошибку'));
+      };
+
+      script.async = true;
+      script.onerror = () => fail('Не удалось загрузить скрипт. Проверьте URL веб-приложения.');
+      const sep = st.url.indexOf('?') === -1 ? '?' : '&';
+      script.src = st.url + sep + params.toString();
+      document.head.appendChild(script);
+    });
   }
 
   /* ─────────────── Mapping ─────────────── */
   function toEvent(task) {
     const timed = Boolean(task.time);
     const priority = PRIO_LABEL[task.priority] ? task.priority : 'medium';
+
     const event = {
+      id: task.googleId || undefined,
       summary: task.title,
       description: 'AURUM · ' + PRIO_LABEL[priority] + (task.done ? ' · выполнено' : ''),
       extendedProperties: {
@@ -346,21 +175,12 @@
           priority: priority,
           done: task.done ? '1' : '0'
         }
-      },
-      reminders: {
-        useDefault: false,
-        overrides: [{
-          method: 'popup',
-          minutes: timed ? CONFIG.reminderMinutes : CONFIG.allDayReminderMinutes
-        }]
-      },
-      transparency: task.done ? 'transparent' : 'opaque',
-      colorId: task.done ? '8' : (priority === 'high' ? '11' : priority === 'low' ? '9' : '5')
+      }
     };
 
     if (timed) {
-      event.start = { dateTime: `${task.date}T${task.time}:00`, timeZone: TZ };
-      event.end = { dateTime: addMinutes(task.date, task.time, 30), timeZone: TZ };
+      event.start = { dateTime: `${task.date}T${task.time}:00` };
+      event.end = { dateTime: addMinutes(task.date, task.time, 30) };
     } else {
       event.start = { date: task.date };
       event.end = { date: addDays(task.date, 1) };
@@ -400,14 +220,14 @@
     };
   }
 
-  function applyRemote(payload) {
+  function applyRemote(items) {
     const tasks = state.tasks;
-    const detectDeletes = st.lastSync > 0 && !payload.truncated;
+    const detectDeletes = st.lastSync > 0;
     const seen = new Set();
     const byGoogle = new Map();
     for (const task of tasks) if (task.googleId) byGoogle.set(task.googleId, task);
 
-    for (const event of payload.items) {
+    for (const event of items) {
       if (tombstones.has(event.id)) continue;
       const remote = toTask(event);
       if (!remote) continue;
@@ -450,54 +270,53 @@
   }
 
   async function pushTask(task) {
-    const cal = encodeURIComponent(st.calendarId);
-    const body = toEvent(task);
-    let result;
+    const result = await jsonp('save', { event: toEvent(task) });
+    const event = result.event;
+    if (!event || !event.id) throw new Error('Скрипт не вернул событие');
 
-    if (task.googleId) {
-      result = await api(`/calendars/${cal}/events/${encodeURIComponent(task.googleId)}`, {
-        method: 'PATCH',
-        body
-      });
-    } else {
-      result = await api(`/calendars/${cal}/events`, { method: 'POST', body });
-    }
-
-    if (result && result.id) {
-      task.googleId = result.id;
-      task.etag = result.etag || '';
-      task.updatedAt = result.updated ? (Date.parse(result.updated) || Date.now()) : Date.now();
-      task.dirty = false;
-    }
+    task.googleId = event.id;
+    task.etag = event.etag || '';
+    task.updatedAt = event.updated ? (Date.parse(event.updated) || Date.now()) : Date.now();
+    task.dirty = false;
   }
 
   async function pushLocal() {
     const pending = state.tasks.filter((t) => t.dirty || !t.googleId);
     for (const task of pending) {
-      try {
-        await pushTask(task);
-      } catch (err) {
-        if (err.status === 404 && task.googleId) {
-          task.googleId = '';
-          delete task.etag;
-          await pushTask(task);
-        } else {
-          throw err;
-        }
-      }
+      await pushTask(task);
     }
   }
 
   async function flushTombstones() {
-    const cal = encodeURIComponent(st.calendarId);
     for (const id of [...tombstones]) {
-      try {
-        await api(`/calendars/${cal}/events/${encodeURIComponent(id)}`, { method: 'DELETE' });
-      } catch (err) {
-        if (err.status !== 404 && err.status !== 410) throw err;
-      }
+      await jsonp('delete', { id: id });
     }
     saveTrash();
+  }
+
+  function pruneTombstones(items) {
+    if (!tombstones.size) return;
+    const alive = new Set(items.map((e) => e.id));
+    let changed = false;
+    for (const id of [...tombstones]) {
+      if (!alive.has(id)) {
+        tombstones.delete(id);
+        changed = true;
+      }
+    }
+    if (changed) saveTrash();
+  }
+
+  function resetGoogleLinks() {
+    for (const task of state.tasks) {
+      if (task.googleId) {
+        delete task.googleId;
+        delete task.etag;
+        task.dirty = true;
+      }
+    }
+    st.lastSync = 0;
+    remove(KEYS.last);
   }
 
   /* ─────────────── Sync ─────────────── */
@@ -509,15 +328,8 @@
 
   function handleError(err, silent) {
     console.warn('[AURUM · Google]', err);
-    const message = (err && err.message) || 'Неизвестная ошибка синхронизации';
-    if (err && err.status === 401) {
-      clearToken();
-      st.status = 'auth';
-      st.error = 'Сессия Google истекла — войдите снова.';
-    } else {
-      st.status = 'error';
-      st.error = message;
-    }
+    st.status = 'error';
+    st.error = (err && err.message) || 'Неизвестная ошибка синхронизации';
     updateBadge();
     renderModal();
     if (!silent) toast(st.error);
@@ -525,12 +337,10 @@
 
   async function syncNow(options = {}) {
     const silent = Boolean(options.silent);
-    st.silent = silent;
-
-    if (st.busy) return;
-    if (!st.token) {
-      setStatus('auth');
-      return;
+    if (st.busy) return false;
+    if (!st.url || !st.secret) {
+      setStatus('off');
+      return false;
     }
 
     st.busy = true;
@@ -538,26 +348,14 @@
     setStatus('syncing');
 
     try {
-      await ensureCalendar();
       await flushTombstones();
 
-      const payload = await fetchEvents();
-      applyRemote(payload);
+      const data = await jsonp('list');
+      const items = Array.isArray(data.items) ? data.items : [];
 
-      // Снимаем надгробия только когда события точно больше нет в выдаче.
-      if (tombstones.size) {
-        const alive = new Set(payload.items.map((e) => e.id));
-        let changed = false;
-        for (const id of [...tombstones]) {
-          if (!alive.has(id)) {
-            tombstones.delete(id);
-            changed = true;
-          }
-        }
-        if (changed) saveTrash();
-      }
+      applyRemote(items);
+      pruneTombstones(items);
 
-      // Демонстрационные задачи не переносим в Google и убираем после первой синхронизации.
       if (state.tasks.some((t) => t.demo)) {
         state.tasks = state.tasks.filter((t) => !t.demo);
       }
@@ -571,15 +369,46 @@
       render();
       setStatus('ok');
       if (!silent) toast('Синхронизировано с Google');
+      return true;
     } catch (err) {
       st.busy = false;
       save();
       handleError(err, silent);
+      return false;
+    }
+  }
+
+  async function connect(options = {}) {
+    if (!st.url || !st.secret) {
+      st.editCreds = true;
+      setStatus('off');
+      return;
+    }
+
+    setStatus('syncing');
+
+    try {
+      const info = await jsonp('status');
+      const calendarId = info.calendarId || '';
+
+      if (st.calendarId && calendarId && st.calendarId !== calendarId) {
+        resetGoogleLinks();
+      }
+      st.calendarId = calendarId;
+      if (calendarId) write(KEYS.calendar, calendarId);
+      st.calendar = info.calendar || CONFIG.calendarName;
+
+      const ok = await syncNow({ silent: true });
+      if (ok && !options.silent) {
+        toast('Google подключён — задачи синхронизируются');
+      }
+    } catch (err) {
+      handleError(err, options.silent);
     }
   }
 
   function schedule(ms) {
-    if (!st.token) return;
+    if (!st.url || !st.secret) return;
     clearTimeout(st.debounce);
     st.debounce = window.setTimeout(() => syncNow({ silent: true }), ms);
   }
@@ -614,7 +443,7 @@
     if (!els.state || !els.dot) return;
     const labels = {
       off: 'не настроено',
-      auth: 'войти',
+      auth: 'проверить',
       syncing: 'синхронизация',
       ok: 'подключено',
       error: 'ошибка'
@@ -629,10 +458,10 @@
 
   function statusCard() {
     const map = {
-      off: ['Не подключено', 'Задачи пока хранятся только в этом браузере.'],
-      auth: ['Нужен вход', 'Client ID сохранён — осталось разрешить доступ к Google.'],
+      off: ['Не подключено', 'Скрипт Google ещё не подключён.'],
+      auth: ['Нужно проверить', 'Адрес и секрет сохранены — осталось проверить связь.'],
       syncing: ['Синхронизация…', 'Обмениваемся задачами с Google Календарём.'],
-      ok: ['Подключено', 'Последняя синхронизация: ' + lastSyncText()],
+      ok: ['Подключено', 'Последняя синхронизация: ' + lastSyncText() + ' · ' + st.calendar],
       error: ['Ошибка', st.error || 'Не удалось синхронизироваться.']
     };
     const info = map[st.status] || map.off;
@@ -645,17 +474,21 @@
     </div>`;
   }
 
-  function clientForm() {
+  function credsForm() {
     return `<form class="sync-form" data-sync-form novalidate>
       <label class="sync-field">
-        <span>OAuth Client ID</span>
-        <input id="clientIdInput" type="text" value="${escapeHtml(st.clientId)}" placeholder="…apps.googleusercontent.com" autocomplete="off" spellcheck="false">
+        <span>Адрес веб-приложения</span>
+        <input id="scriptUrlInput" type="text" value="${escapeHtml(st.url)}" placeholder="https://script.google.com/macros/s/.../exec" autocomplete="off" spellcheck="false">
+      </label>
+      <label class="sync-field">
+        <span>Секретный код</span>
+        <input id="scriptSecretInput" type="text" value="${escapeHtml(st.secret)}" placeholder="секрет из функции setup" autocomplete="off" spellcheck="false">
       </label>
       ${st.formError ? `<p class="sync-form-error">${escapeHtml(st.formError)}</p>` : ''}
-      <p class="sync-hint">Это публичный идентификатор из Google Cloud Console, не секрет.</p>
+      <p class="sync-hint">URL заканчивается на <code>/exec</code>. Секрет показывает функция <code>setup</code>.</p>
       <div class="sync-actions">
-        <button class="btn-gold" type="submit">Сохранить Client ID</button>
-        ${st.clientId ? '<button class="btn-outline" type="button" data-act="cancel-edit">Отмена</button>' : ''}
+        <button class="btn-gold" type="submit">Проверить и подключить</button>
+        ${st.url ? '<button class="btn-outline" type="button" data-act="cancel-edit">Отмена</button>' : ''}
       </div>
     </form>`;
   }
@@ -663,8 +496,8 @@
   function actionsForStatus() {
     if (st.status === 'auth') {
       return `<div class="sync-actions">
-        <button class="btn-gold" type="button" data-act="connect">Войти через Google</button>
-        <button class="btn-outline" type="button" data-act="edit-client">Изменить Client ID</button>
+        <button class="btn-gold" type="button" data-act="connect">Проверить и подключить</button>
+        <button class="btn-outline" type="button" data-act="edit-creds">Изменить</button>
       </div>`;
     }
     if (st.status === 'syncing') {
@@ -675,62 +508,47 @@
         <button class="btn-gold" type="button" data-act="sync">Синхронизировать</button>
         <button class="btn-outline" type="button" data-act="disconnect">Отключить</button>
       </div>
-      <div class="sync-links"><button class="sync-link" type="button" data-act="edit-client">Изменить Client ID</button></div>`;
+      <div class="sync-links"><button class="sync-link" type="button" data-act="edit-creds">Изменить адрес и секрет</button></div>`;
     }
     if (st.status === 'error') {
-      const primary = st.token
-        ? '<button class="btn-gold" type="button" data-act="sync">Повторить</button>'
-        : '<button class="btn-gold" type="button" data-act="connect">Войти через Google</button>';
-      const reauth = st.token
-        ? '<button class="btn-outline" type="button" data-act="connect">Войти заново</button>'
-        : '';
-      return `<div class="sync-actions">${primary}${reauth}</div>
-      <div class="sync-links"><button class="sync-link" type="button" data-act="edit-client">Изменить Client ID</button></div>`;
+      return `<div class="sync-actions">
+        <button class="btn-gold" type="button" data-act="connect">Повторить</button>
+        <button class="btn-outline" type="button" data-act="edit-creds">Изменить</button>
+      </div>`;
     }
     return '';
   }
 
   function setupDetails() {
-    const origin = location.protocol === 'file:' ? '' : location.origin;
     return `<details class="sync-details">
-      <summary>Как получить Client ID</summary>
+      <summary>Как подключить скрипт Google</summary>
       <ol>
-        <li>Откройте <b>console.cloud.google.com</b> и создайте проект.</li>
-        <li>APIs &amp; Services → Library → <b>Google Calendar API</b> → Enable.</li>
-        <li>OAuth consent screen → External → Testing → добавьте свой аккаунт в Test users.</li>
-        <li>Credentials → Create credentials → OAuth client ID → Web application.</li>
-        <li>В Authorized JavaScript origins добавьте адрес приложения${origin ? `: <code>${escapeHtml(origin)}</code>` : ''}. Для локальной проверки подойдёт <code>http://localhost:8000</code>.</li>
-        <li>Скопируйте Client ID сюда и войдите в Google.</li>
+        <li>Откройте <b>script.google.com</b> → <b>New project</b>.</li>
+        <li>Удалите стандартный код и вставьте <b>Code.gs</b> из папки приложения.</li>
+        <li>Сохраните, выберите функцию <b>setup</b> и нажмите <b>Run</b>; разрешите доступ к Календарю.</li>
+        <li>В журнале выполнения скопируйте строку <b>Секрет: …</b>.</li>
+        <li><b>Deploy → New deployment → Web app</b>: Execute as <b>Me</b>, Who has access <b>Anyone</b> → <b>Deploy</b>.</li>
+        <li>Скопируйте URL, заканчивающийся на <code>/exec</code>, и вставьте сюда вместе с секретом.</li>
       </ol>
+      <p class="sync-hint">В Project Settings → Time zone выберите <b>Europe/Minsk</b>.</p>
     </details>`;
   }
 
   function notes() {
     return `<div class="sync-notes">
-      <p><b>Напоминания.</b> За ${CONFIG.reminderMinutes} минут до задачи; для задач без времени — в 09:00. Их присылает Google Календарь.</p>
-      <p><b>Доступ.</b> Приложение работает с отдельным календарём «${escapeHtml(CONFIG.calendarName)}» и не изменяет остальные календари. Google при авторизации запрашивает доступ к календарям — это ограничение его API.</p>
-      <p><b>Приватность.</b> Токен доступа хранится только в текущей вкладке и исчезает при её закрытии.</p>
-      <p><a class="sync-doc" href="GOOGLE-SETUP.md" target="_blank" rel="noopener">Подробная инструкция по настройке →</a></p>
+      <p><b>Напоминания.</b> За 15 минут для задач со временем; задачи без времени создаются как события на весь день. Напоминания присылает Google Календарь.</p>
+      <p><b>Доступ.</b> Скрипт работает в вашем Google-аккаунте и использует отдельный календарь «${escapeHtml(CONFIG.calendarName)}».</p>
+      <p><b>Приватность.</b> Адрес и секрет хранятся в этом браузере. Не публикуйте секрет — он даёт доступ к вашему календарю.</p>
     </div>`;
   }
 
   function renderModal() {
     if (!st.modalOpen || !els.body) return;
-    const isFile = location.protocol === 'file:';
     const scroll = els.body.scrollTop;
-    let html = '';
+    let html = statusCard();
 
-    if (isFile) {
-      html += `<div class="sync-warn">
-        <b>Приложение открыто из файла</b>
-        <p>Google-вход работает только по адресу <b>http(s)</b>. Разместите папку на GitHub Pages или Netlify — либо запустите локальный сервер. Для телефона нужен публичный HTTPS-адрес.</p>
-      </div>`;
-    }
-
-    html += statusCard();
-
-    if (st.editClient || !st.clientId) {
-      html += clientForm();
+    if (st.editCreds || !st.url || !st.secret) {
+      html += credsForm();
     } else {
       html += actionsForStatus();
     }
@@ -752,7 +570,6 @@
     renderModal();
     const close = $('[data-sync-close]', els.modal);
     if (close) close.focus();
-    if (st.clientId) loadGis().catch(() => { /* пользователь увидит ошибку при входе */ });
   }
 
   function closeModal() {
@@ -763,62 +580,57 @@
     if (st.lastFocus && st.lastFocus.focus) st.lastFocus.focus();
   }
 
-  async function connect() {
-    if (!st.clientId) {
-      st.editClient = true;
+  function normalizeUrl(value) {
+    let url = String(value || '').trim();
+    if (!url) return '';
+    if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
+    return url.replace(/\/+$/, '');
+  }
+
+  function isScriptUrl(url) {
+    return /^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/(exec|dev)$/.test(url) ||
+      /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/.+$/.test(url);
+  }
+
+  function submitCreds(event) {
+    event.preventDefault();
+    const urlInput = els.body.querySelector('#scriptUrlInput');
+    const secretInput = els.body.querySelector('#scriptSecretInput');
+    const url = normalizeUrl(urlInput ? urlInput.value : '');
+    const secret = secretInput ? secretInput.value.trim() : '';
+
+    if (!isScriptUrl(url)) {
+      st.formError = 'Нужен URL веб-приложения Apps Script, заканчивающийся на /exec.';
       renderModal();
       return;
     }
-    if (location.protocol === 'file:') {
-      st.status = 'error';
-      st.error = 'Google-вход не работает из файла. Откройте приложение по http(s).';
-      updateBadge();
+    if (secret.length < 8) {
+      st.formError = 'Секрет слишком короткий — скопируйте его из функции setup.';
       renderModal();
       return;
     }
 
-    st.error = '';
-    setStatus('syncing');
-
-    try {
-      await requestToken();
-      await ensureCalendar();
-      await syncNow({ silent: true });
-      toast('Google Календарь подключён');
-    } catch (err) {
-      handleError(err, false);
-    }
+    st.url = url;
+    st.secret = secret;
+    st.formError = '';
+    st.editCreds = false;
+    write(KEYS.url, url);
+    write(KEYS.secret, secret);
+    setStatus('auth');
+    connect({ silent: false });
   }
 
   function disconnect() {
-    clearToken();
+    remove(KEYS.url);
+    remove(KEYS.secret);
+    st.url = '';
+    st.secret = '';
+    st.editCreds = true;
+    st.status = 'off';
     st.error = '';
-    setStatus('auth');
-    toast('Google отключён — задачи остались на месте');
-  }
-
-  function submitClientId(event) {
-    event.preventDefault();
-    const input = els.body.querySelector('#clientIdInput');
-    const value = input ? input.value.trim() : '';
-    if (!value) {
-      st.formError = 'Вставьте Client ID из Google Cloud Console.';
-      renderModal();
-      return;
-    }
-    if (!/\.apps\.googleusercontent\.com$/i.test(value)) {
-      st.formError = 'Похоже, это не Client ID: он оканчивается на .apps.googleusercontent.com';
-      renderModal();
-      return;
-    }
-    st.clientId = value;
-    st.formError = '';
-    st.editClient = false;
-    write(KEYS.client, value);
-    st.status = st.token ? 'ok' : 'auth';
     updateBadge();
     renderModal();
-    toast('Client ID сохранён');
+    toast('Синхронизация отключена — задачи остались на месте');
   }
 
   function bindUI() {
@@ -832,15 +644,15 @@
       const action = e.target.closest('[data-act]');
       if (!action) return;
       const act = action.dataset.act;
-      if (act === 'connect') connect();
-      if (act === 'sync') syncNow();
+      if (act === 'connect') connect({ silent: false });
+      if (act === 'sync') syncNow({ silent: false });
       if (act === 'disconnect') disconnect();
-      if (act === 'edit-client') { st.editClient = true; st.formError = ''; renderModal(); }
-      if (act === 'cancel-edit') { st.editClient = false; st.formError = ''; renderModal(); }
+      if (act === 'edit-creds') { st.editCreds = true; st.formError = ''; renderModal(); }
+      if (act === 'cancel-edit') { st.editCreds = false; st.formError = ''; renderModal(); }
     });
 
     els.modal.addEventListener('submit', (e) => {
-      if (e.target.matches('[data-sync-form]')) submitClientId(e);
+      if (e.target.matches('[data-sync-form]')) submitCreds(e);
     });
 
     document.addEventListener('keydown', (e) => {
@@ -851,11 +663,11 @@
     }, true);
 
     window.addEventListener('focus', () => {
-      if (st.token && Date.now() - st.lastSync > 60000) syncNow({ silent: true });
+      if (st.url && st.secret && Date.now() - st.lastSync > 60000) syncNow({ silent: true });
     });
 
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && st.token && Date.now() - st.lastSync > 60000) {
+      if (document.visibilityState === 'visible' && st.url && st.secret && Date.now() - st.lastSync > 60000) {
         syncNow({ silent: true });
       }
     });
@@ -864,7 +676,7 @@
   function startPolling() {
     clearInterval(st.timer);
     st.timer = window.setInterval(() => {
-      if (!st.token || st.busy) return;
+      if (!st.url || !st.secret || st.busy) return;
       if (document.visibilityState !== 'visible') return;
       if (Date.now() - st.lastSync < 60000) return;
       syncNow({ silent: true });
@@ -883,21 +695,16 @@
 
     loadTrash();
 
-    st.clientId = read(KEYS.client, '') || CONFIG.googleClientId || '';
+    st.url = read(KEYS.url, '');
+    st.secret = read(KEYS.secret, '');
     st.calendarId = read(KEYS.calendar, '');
     st.lastSync = Number(read(KEYS.last, '0')) || 0;
 
     bindUI();
 
-    const hasToken = restoreToken();
-    if (st.clientId && hasToken) {
-      st.status = 'ok';
-      setTimeout(() => syncNow({ silent: true }), 500);
-    } else if (st.clientId) {
+    if (st.url && st.secret) {
       st.status = 'auth';
-    } else if (hasToken) {
-      clearToken();
-      st.status = 'off';
+      setTimeout(() => connect({ silent: true }), 400);
     } else {
       st.status = 'off';
     }
